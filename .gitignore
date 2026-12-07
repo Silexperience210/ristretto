@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+# fetched by scripts/fetch_upstream.sh (Espresso's code, pinned in upstream/COMMIT)
+upstream/qsb2/
+upstream/solver/
+upstream/verifier/
+build/

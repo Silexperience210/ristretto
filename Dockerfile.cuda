@@ -1,0 +1,40 @@
+# Ristretto with the CUDA build of the solver, for a PC with an NVIDIA card (linux/amd64): mostly the offline signer.
+#   docker run --gpus all -p 127.0.0.1:3210:3210 -v ristretto-signer:/data ghcr.io/silexperience210/ristretto:1.2.0-cuda --offline
+# Without a card, or if the CUDA build fails, the same search goes on with the CPU builds (pqwallet.engine._search).
+
+ARG PQSB_COMMIT=d021ad902931f606430276268941856df11f1415
+
+FROM rust:1-bookworm AS build
+ARG PQSB_COMMIT
+RUN apt-get update && apt-get install -y --no-install-recommends g++ git ca-certificates && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+RUN git clone https://github.com/EspressoSystems/PQSB.git pqsb \
+ && cd pqsb && git checkout --detach "$PQSB_COMMIT" && test "$(git rev-parse HEAD)" = "$PQSB_COMMIT"
+WORKDIR /src/pqsb/pqai-btc-everything/implementation-app
+RUN g++ -O2 -std=gnu++17 -x c++ -DQSB_HOST_BUILD -pthread -o solver/search_cpu solver/search.cu \
+ && g++ -O2 -std=gnu++17 -x c++ -DQSB_HOST_BUILD -DQSB_X86_SHA -msha -msse4.1 -pthread -o solver/search_shani_cpu solver/search.cu \
+ && cargo build --release --locked --manifest-path verifier/Cargo.toml
+
+FROM nvidia/cuda:12.6.3-devel-ubuntu24.04 AS gpu
+COPY --from=build /src/pqsb/pqai-btc-everything/implementation-app/solver /solver
+# every major architecture from Maxwell to Blackwell, as upstream's `nvcc -O3 -o search search.cu` builds for one
+RUN cd /solver && nvcc -O3 -arch=all-major -o search search.cu
+
+FROM nvidia/cuda:12.6.3-runtime-ubuntu24.04
+ARG PQSB_COMMIT
+RUN apt-get update && apt-get install -y --no-install-recommends python3 python3-pip tini && rm -rf /var/lib/apt/lists/* \
+ && pip install --no-cache-dir --break-system-packages "cryptography>=43,<47"
+COPY --from=build /src/pqsb/pqai-btc-everything/implementation-app/qsb2 /app/upstream/qsb2
+COPY --from=build /src/pqsb/pqai-btc-everything/implementation-app/solver/search_cpu /src/pqsb/pqai-btc-everything/implementation-app/solver/search_shani_cpu /app/upstream/solver/
+COPY --from=gpu /solver/search /app/upstream/solver/search
+COPY --from=build /src/pqsb/pqai-btc-everything/implementation-app/verifier/target/release/qsb_verify /app/upstream/verifier/target/release/qsb_verify
+COPY app /app/app
+ENV PQSB_UPSTREAM=/app/upstream PQSB_DATA=/data PQSB_PORT=3210 PQSB_HOST=0.0.0.0 PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+RUN echo "$PQSB_COMMIT" > /app/upstream/COMMIT && rm -rf /app/upstream/qsb2/__pycache__ \
+ && mkdir -p /data && chown 1000:1000 /data \
+ && python3 -c "import sys; sys.path.insert(0, '/app/app'); import pqwallet.engine" \
+ && /app/upstream/verifier/target/release/qsb_verify < /dev/null
+USER 1000:1000
+WORKDIR /app/app
+EXPOSE 3210
+ENTRYPOINT ["tini", "--", "python3", "-m", "pqwallet.server"]

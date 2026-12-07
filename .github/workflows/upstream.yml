@@ -1,0 +1,79 @@
+name: upstream PQSB watch
+
+# Every day: has Espresso published a new commit of PQSB? If so, run Ristretto's tests against it and open an issue
+# with the result and the files that changed. The pinned commit (upstream/COMMIT) only moves when a person updates it:
+# vaults already funded must stay spendable with the code they were made with.
+
+on:
+  schedule:
+    - cron: '17 6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  watch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - id: head
+        name: Latest commit of EspressoSystems/PQSB
+        run: |
+          head=$(git ls-remote https://github.com/EspressoSystems/PQSB.git HEAD | cut -f1)
+          pinned=$(cat upstream/COMMIT)
+          echo "head=$head" >> $GITHUB_OUTPUT
+          echo "pinned=$pinned" >> $GITHUB_OUTPUT
+          if [ "$head" = "$pinned" ]; then echo "new=no" >> $GITHUB_OUTPUT; else echo "new=yes" >> $GITHUB_OUTPUT; fi
+      - id: seen
+        if: steps.head.outputs.new == 'yes'
+        env: { GH_TOKEN: '${{ github.token }}' }
+        run: |
+          n=$(gh issue list --state all --search "PQSB ${{ steps.head.outputs.head }} in:title" --json number --jq length)
+          echo "seen=$n" >> $GITHUB_OUTPUT
+      - if: steps.head.outputs.new == 'yes' && steps.seen.outputs.seen == '0'
+        uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - id: test
+        if: steps.head.outputs.new == 'yes' && steps.seen.outputs.seen == '0'
+        name: Tests against the new commit
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          echo "${{ steps.head.outputs.head }}" > upstream/COMMIT
+          scripts/fetch_upstream.sh
+          git clone -q https://github.com/EspressoSystems/PQSB.git /tmp/new
+          git -C /tmp/new diff --stat ${{ steps.head.outputs.pinned }} ${{ steps.head.outputs.head }} -- \
+            pqai-btc-everything/implementation-app/qsb2 pqai-btc-everything/implementation-app/solver \
+            pqai-btc-everything/implementation-app/verifier > /tmp/diffstat.txt || true
+          scripts/build_native.sh upstream
+          V=32.1; cd /tmp
+          curl -sSfLO https://bitcoincore.org/bin/bitcoin-core-$V/bitcoin-$V-x86_64-linux-gnu.tar.gz
+          curl -sSfLO https://bitcoincore.org/bin/bitcoin-core-$V/SHA256SUMS
+          grep "bitcoin-$V-x86_64-linux-gnu.tar.gz" SHA256SUMS | sha256sum -c && tar xzf bitcoin-$V-x86_64-linux-gnu.tar.gz
+          cd "$GITHUB_WORKSPACE"
+          pip install "cryptography>=43,<47"
+          BITCOIN_BIN=/tmp/bitcoin-$V/bin PQSB_REQUIRE_VERIFIER=1 python -m unittest tests/test_unit.py \
+            tests/test_derivation_review.py tests/test_e2e.py tests/test_offline.py tests/test_cpfp.py 2>&1 | tail -40 > /tmp/tests.txt
+      - if: steps.head.outputs.new == 'yes' && steps.seen.outputs.seen == '0'
+        name: Issue
+        env: { GH_TOKEN: '${{ github.token }}' }
+        run: |
+          {
+            echo "Espresso a publié un nouveau commit de PQSB : ${{ steps.head.outputs.head }}"
+            echo "(Ristretto utilise ${{ steps.head.outputs.pinned }})."
+            echo
+            echo "Tests de Ristretto contre ce commit : **${{ steps.test.outcome == 'success' && 'réussis' || 'en échec' }}**"
+            echo
+            echo '```'; cat /tmp/tests.txt 2>/dev/null; echo '```'
+            echo
+            echo "Fichiers modifiés (qsb2, solveur, vérificateur) :"
+            echo '```'; cat /tmp/diffstat.txt 2>/dev/null; echo '```'
+            echo
+            echo "Avant de changer upstream/COMMIT : lire le diff de p2wsh.py, p2wsh_pins.py, predicate.py, tx.py et"
+            echo "search.cu ; la dérivation des coffres (derive.py) reprend Lock.generate et doit rester identique."
+            echo "Les coffres déjà approvisionnés doivent rester dépensables : garder l'ancien commit si le format change."
+          } > /tmp/body.md
+          gh issue create --title "Nouvelle version de PQSB : ${{ steps.head.outputs.head }}" --body-file /tmp/body.md

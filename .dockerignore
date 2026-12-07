@@ -1,0 +1,7 @@
+.git
+upstream
+build
+tests
+docs
+umbrel-store
+**/__pycache__
